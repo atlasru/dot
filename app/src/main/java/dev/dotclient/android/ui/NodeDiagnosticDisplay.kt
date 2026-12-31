@@ -9,12 +9,14 @@ internal data class NodeDiagnosticDisplay(
     val result: PingResult? = null,
 )
 
-internal fun DotUiState.nodeDiagnosticDisplay(id: String, untestedLabel: String = "--"): NodeDiagnosticDisplay {
+internal fun DotUiState.nodeDiagnosticDisplay(
+    id: String, untestedLabel: String = "--", nowMs: Long = System.currentTimeMillis(),
+): NodeDiagnosticDisplay {
     if (id in testingNodeIds) return NodeDiagnosticDisplay("··")
     val unchecked = uncheckedDiagnosticLabel(selectedSubscriptionId, id)
     if (unchecked != null) return NodeDiagnosticDisplay(unchecked)
 
-    val result = pingResults[id] ?: return NodeDiagnosticDisplay(untestedLabel)
+    val result = measuredResult(selectedSubscriptionId, id, nowMs) ?: return NodeDiagnosticDisplay(untestedLabel)
     val badge = when (result.status) {
         PingStatus.OK -> "${result.latencyMs} ms"
         PingStatus.FAIL -> "FAIL"

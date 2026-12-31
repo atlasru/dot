@@ -48,6 +48,24 @@ class PingEngineTest {
         assertFalse(tcp.verified(tcp.settings))
         assertEquals(good,PingResult.from(good.json()))
     }
+    @Test fun `current results expire exactly at 15 minutes and exclude future or incompatible values`() {
+        val settings = PingSettings(attempts = 1)
+        val now = 2_000_000L
+        val recent = PingResult(settings, 35, now - 899_999, PingStatus.OK, null, listOf(35))
+        assertTrue(recent.verified(settings, now))
+        assertFalse(recent.copy(testedAtMs = now - 900_000).isCurrent(settings, now))
+        assertFalse(recent.copy(testedAtMs = now + 1).isCurrent(settings, now))
+        assertFalse(recent.copy(testedAtMs = Long.MIN_VALUE).isCurrent(settings, now))
+        assertFalse(recent.copy(activeTunnel = true).isCurrent(settings, now))
+        assertFalse(recent.isCurrent(settings.copy(url = "https://example.com/"), now))
+        val tcp = recent.copy(settings = settings.copy(method = PingMethod.TCP))
+        assertTrue(tcp.isCurrent(tcp.settings, now))
+        assertFalse(tcp.verified(tcp.settings, now))
+        val good = mapOf("node" to recent)
+        assertSame(good, good.currentNodeResults(settings, now))
+        assertEquals(good, (good + ("expired" to recent.copy(testedAtMs = now - 900_000))).currentNodeResults(settings, now))
+    }
+
     @Test fun `GET and HEAD go through specified HTTP proxy and reject bad status`() = runBlocking {
         MockWebServer().use { proxy ->
             proxy.start()
@@ -84,6 +102,33 @@ class PingEngineTest {
             val job=async(start = CoroutineStart.UNDISPATCHED) { measure(settings) { httpAttempt(settings, route) } }
             withTimeout(1000) { job.cancelAndJoin() }
             assertTrue(job.isCancelled)
+        }
+    }
+
+    @Test fun `cancellation aborts attempts without reporting a measurement`() = runBlocking {
+        var calls = 0
+        val started = CompletableDeferred<Unit>()
+        val job = async {
+            measure(PingSettings(attempts = 3)) {
+                calls++
+                started.complete(Unit)
+                awaitCancellation()
+            }
+        }
+        withTimeout(1_000) { started.await() }
+        withTimeout(1_000) { job.cancelAndJoin() }
+        assertTrue(job.isCancelled)
+        assertEquals(1, calls)
+    }
+
+    @Test fun `GET latency includes controlled local response body delay`() = runBlocking {
+        MockWebServer().use { proxy ->
+            proxy.start()
+            val settings = PingSettings(url = "http://destination.invalid/", attempts = 1)
+            proxy.enqueue(MockResponse().setBody("synthetic response").setBodyDelay(200, java.util.concurrent.TimeUnit.MILLISECONDS))
+            val measured = measure(settings) { httpAttempt(settings, loopbackProxy(proxy.port)) }
+            assertTrue(measured.success)
+            assertTrue("GET must include body transfer: ${measured.latencyMs}", measured.latencyMs!! >= 150)
         }
     }
 

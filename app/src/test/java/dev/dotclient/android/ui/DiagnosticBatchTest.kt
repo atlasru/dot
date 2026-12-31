@@ -10,6 +10,7 @@ import dev.dotclient.android.core.model.Subscription
 import dev.dotclient.android.core.settings.AppSettings
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 class DiagnosticBatchTest {
@@ -61,12 +62,38 @@ class DiagnosticBatchTest {
         assertEquals(listOf(measured, unavailable, missing), state.sortedProfiles)
     }
 
+    @Test fun autoUsesTheSameCurrentEligibleMeasurementsAsNodeList() {
+        val now = 2_000_000L
+        val nodes = listOf(node("cancelled"), node("excluded"), node("expired"), node("healthy"), node("slow"))
+        val (cancelled, excluded, expired, healthy, slow) = nodes
+        val measured = mapOf(
+            cancelled.id to result(1).copy(testedAtMs = now),
+            excluded.id to result(2).copy(testedAtMs = now),
+            expired.id to result(3).copy(testedAtMs = now - 900_000),
+            healthy.id to result(50).copy(testedAtMs = now),
+            slow.id to result(500).copy(testedAtMs = now),
+        )
+        val group = Subscription(id = "group", name = "group", url = "", profiles = nodes)
+        val state = DotUiState(
+            settings = AppSettings(autoExcluded = setOf(excluded.id), autoMaxLatencyMs = 100),
+            subscriptions = listOf(group), selectedSubscriptionId = group.id,
+            pingResults = measured,
+            diagnosticBatch = DiagnosticBatch(group.id, setOf(cancelled.id), phase = DiagnosticBatchPhase.CANCELLED),
+        )
+        assertEquals(healthy.id, state.verifiedAutoProfile(nowMs = now)?.id)
+        assertNull(state.measuredResult(group.id, cancelled.id, now))
+        val tcpSettings = PingSettings(method = PingMethod.TCP)
+        val tcp = state.copy(settings = state.settings.copy(ping = tcpSettings),
+            pingResults = measured.mapValues { it.value.copy(settings = tcpSettings) })
+        assertNull(tcp.verifiedAutoProfile(nowMs = now))
+    }
+
     private fun result(
         latency: Long?,
         error: String? = null,
         settings: PingSettings = PingSettings(),
         status: PingStatus = if (latency != null) PingStatus.OK else PingStatus.UNAVAILABLE,
-    ) = PingResult(settings = settings, latencyMs = latency, testedAtMs = 1,
+    ) = PingResult(settings = settings, latencyMs = latency, testedAtMs = System.currentTimeMillis(),
         status = status, error = error, samples = listOfNotNull(latency))
 
     private fun node(name: String) = ProxyNode(

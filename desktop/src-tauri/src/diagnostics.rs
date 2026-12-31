@@ -8,6 +8,8 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+const NODE_RESULT_LIFETIME_MS: u64 = 15 * 60_000;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PingResult {
     pub method: PingMethod,
@@ -30,15 +32,16 @@ impl PingResult {
     }
 
     pub fn compatible(&self, settings: &PingSettings) -> bool {
-        !self.active_tunnel && &self.settings == settings
+        !self.active_tunnel && self.method == settings.method && &self.settings == settings
+    }
+    pub fn current_at(&self, settings: &PingSettings, now: u64) -> bool {
+        self.compatible(settings)
+            && now
+                .checked_sub(self.tested_at_ms)
+                .is_some_and(|age| age < NODE_RESULT_LIFETIME_MS)
     }
     pub fn verified(&self, settings: &PingSettings) -> bool {
-        self.success
-            && self.method.proxy()
-            && self.compatible(settings)
-            && now_ms()
-                .checked_sub(self.tested_at_ms)
-                .is_some_and(|age| age < 900_000)
+        self.success && self.method.proxy() && self.current_at(settings, now_ms())
     }
 }
 pub fn now_ms() -> u64 {
@@ -197,6 +200,43 @@ mod tests {
         assert!(!r.compatible(&s));
         let r = measure(&s, false, &c, || Ok(1));
         assert!(!r.verified(&s));
+    }
+    #[test]
+    fn freshness_uses_inclusive_zero_exclusive_fifteen_minutes_and_matching_settings() {
+        let c = AtomicBool::new(false);
+        let mut settings = PingSettings::default();
+        settings.method = PingMethod::Tcp;
+        let result = measure(&settings, false, &c, || Ok(7));
+        let tested = result.tested_at_ms;
+        assert!(result.current_at(&settings, tested));
+        assert!(result.current_at(&settings, tested + 899_999));
+        assert!(!result.current_at(&settings, tested + 900_000));
+        assert!(!result.current_at(&settings, tested - 1));
+        assert!(!result.verified(&settings));
+
+        let mut changed = settings.clone();
+        changed.method = PingMethod::Icmp;
+        assert!(!result.current_at(&changed, tested));
+        changed = settings.clone();
+        changed.timeout_seconds = 10;
+        assert!(!result.current_at(&changed, tested));
+
+        let mut inconsistent = result.clone();
+        inconsistent.method = PingMethod::ProxyGet;
+        assert!(!inconsistent.current_at(&settings, tested));
+        let active = measure(&settings, true, &c, || Ok(7));
+        assert!(!active.current_at(&settings, active.tested_at_ms));
+    }
+    #[test]
+    fn unavailable_measurement_is_current_but_never_verified() {
+        let c = AtomicBool::new(false);
+        let mut settings = PingSettings::default();
+        settings.method = PingMethod::ProxyHead;
+        let result = measure(&settings, false, &c, || Err("HEAD unsupported by test server".into()));
+        assert!(result.current_at(&settings, result.tested_at_ms));
+        assert!(result.unavailable());
+        assert!(!result.verified(&settings));
+        assert_eq!(result.latency_ms, None);
     }
     #[test]
     fn tcp_loopback_and_hy2_guard() {
