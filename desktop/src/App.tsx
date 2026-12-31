@@ -2,6 +2,7 @@
 import AdvancedSettingsPanel, { DEFAULT_ADVANCED } from "./AdvancedSettings";
 import NodeBrowser from "./NodeBrowser";
 import SubscriptionManager from "./SubscriptionManager";
+import { homePingPresentation } from "./diagnosticPresentation";
 import { getVersion } from "@tauri-apps/api/app";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -13,6 +14,7 @@ import type {
   DiagnosticBatch,
   GroupView,
   NodeSortMode,
+  PingSettings,
   NodeView,
   SelectionView,
   SubscriptionRefreshResult,
@@ -271,6 +273,7 @@ export default function App() {
         vpn={vpn}
         traffic={traffic}
         testing={diagnosticsBusy}
+        pingSettings={prefs.advanced.ping}
         connectionBlocked={!!testingNodeId}
         onToggleVpn={toggleVpn}
         onUrlTest={() => runUrlTest()}
@@ -350,12 +353,13 @@ function NavButton({ label, glyph, detail, active, onClick }: { label: string; g
   </button>;
 }
 
-function ConnectionPanel({ group, node, vpn, traffic, testing, connectionBlocked, onToggleVpn, onUrlTest, onOpenNodes }: {
+function ConnectionPanel({ group, node, vpn, traffic, testing, pingSettings, connectionBlocked, onToggleVpn, onUrlTest, onOpenNodes }: {
   group?: GroupView;
   node?: NodeView;
   vpn: EngineSnapshot;
   traffic: TrafficSnapshot;
   testing: boolean;
+  pingSettings: PingSettings;
   connectionBlocked: boolean;
   onToggleVpn: () => void;
   onUrlTest: () => void;
@@ -367,7 +371,7 @@ function ConnectionPanel({ group, node, vpn, traffic, testing, connectionBlocked
   const orbDisabled = vpn.phase === "stopping" || connectionBlocked || (!node && !connected && vpn.phase !== "starting");
   const orbState = vpn.phase === "error" ? "error" : connected ? "connected" : pending ? "pending" : "";
   const currentNode = vpn.phase !== "connected" || vpn.node_id === node?.id;
-  const testResult = testing ? "TESTING…" : node?.latency_failed ? "FAILED" : node?.latency_ms ? `${node.latency_ms} ms` : "READY";
+  const test = homePingPresentation(node, pingSettings, testing);
   const displayNode = vpn.node_name ?? node?.name ?? "SELECT A NODE";
 
   return <div className="connection-view">
@@ -386,8 +390,8 @@ function ConnectionPanel({ group, node, vpn, traffic, testing, connectionBlocked
       <div className="active-node-meta">{group?.name ?? "NO SUBSCRIPTION"}{node ? ` · ${node.protocol} · ${node.security} · ${node.transport}` : ""}</div>
 
       <div className="connection-actions">
-        <button className={`url-test-button ${node?.latency_failed ? "failed" : ""}`} disabled={!node || pending || testing || !currentNode} onClick={onUrlTest}>
-          <span>URL TEST</span><strong>{testResult}</strong>
+        <button className={`url-test-button ${test.failed ? "failed" : ""}`} disabled={!node || pending || testing || !currentNode} onClick={onUrlTest} title="Test the selected node independently of the active tunnel">
+          <span>{test.label}</span><strong>{test.status}</strong>
         </button>
       </div>
 

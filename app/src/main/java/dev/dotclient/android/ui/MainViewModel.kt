@@ -5,6 +5,7 @@ import android.content.Intent
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import dev.dotclient.android.core.diagnostics.currentNodeResults
 import dev.dotclient.android.core.model.NodeSortMode
 import dev.dotclient.android.core.model.Subscription
 import dev.dotclient.android.core.model.ProxyNode
@@ -90,6 +91,10 @@ class MainViewModel(
             var lastPing=System.nanoTime(); var lastRefresh=System.nanoTime()
             while(true) {
                 kotlinx.coroutines.delay(15_000)
+                mutableState.update { old ->
+                    val current = old.pingResults.currentNodeResults(old.settings.ping)
+                    if (current === old.pingResults) old else old.copy(pingResults = current)
+                }
                 val settings=state.value.settings
                 if(settings.ping.repeatMinutes>0 && System.nanoTime()-lastPing>=settings.ping.repeatMinutes*60_000_000_000L) { runScheduledDiagnostics(); lastPing=System.nanoTime() }
                 if(settings.refreshHours>0 && System.nanoTime()-lastRefresh>=settings.refreshHours*3_600_000_000_000L) { refreshAllSubscriptions(); lastRefresh=System.nanoTime() }
@@ -100,7 +105,7 @@ class MainViewModel(
     private fun loadInitialState(): DotUiState {
         val stored = subscriptionStore.load()
         val settings=runCatching { settingsRepository.load() }.getOrDefault(dev.dotclient.android.core.settings.AppSettings())
-        val results=settingsRepository.results().filterValues { it.settings==settings.ping && !it.activeTunnel }
+        val results=settingsRepository.results().currentNodeResults(settings.ping)
         return DotUiState(
             settings=settings, pingResults=results,
             subscriptions = stored.subscriptions,
@@ -338,7 +343,9 @@ class MainViewModel(
         val group = state.value.subscriptions.firstOrNull { it.id == subscriptionId } ?: return
         if (group.profiles.isEmpty() || state.value.diagnosticsRunning) return
         if (state.value.vpnConnected || state.value.vpnBusy) return
-        val tested = group.profiles.all { profile -> state.value.pingResults[profile.id]?.let { result -> result.settings == state.value.settings.ping && System.currentTimeMillis()-result.testedAtMs in 0..899_999 } == true }
+        val current = state.value
+        val measured = current.currentMeasuredResults(group.id)
+        val tested = group.profiles.all { it.id in measured }
         if (tested) {
             resolveAutoProfile(group)?.let { selected ->
                 selectProfileInternal(selected.id)
@@ -350,9 +357,7 @@ class MainViewModel(
     }
 
     private fun resolveAutoProfile(group: Subscription? = state.value.selectedSubscription): ProxyNode? {
-        val target = group ?: return null
-        val current=state.value
-        return dev.dotclient.android.core.reliability.AutoNodeSelector.selectVerified(target.profiles,current.pingResults,current.settings.ping,current.settings.autoExcluded,current.settings.autoMaxLatencyMs)
+        return state.value.verifiedAutoProfile(group)
     }
 
     private fun resolvedConnectionProfile(): ProxyNode? {
@@ -386,7 +391,7 @@ class MainViewModel(
         val current = state.value
         val group = current.subscriptions.firstOrNull { it.id == subscriptionId } ?: return
         if (group.sortMode != NodeSortMode.DELAY || group.profiles.isEmpty()) return
-        val missing = group.profiles.filter { current.measuredResult(group.id, it.id)?.settings != current.settings.ping }
+        val missing = group.profiles.filter { current.measuredResult(group.id, it.id) == null }
         if (missing.isEmpty() || missing.all { it.id in current.testingNodeIds }) return
 
         delaySortRequest?.cancel()
@@ -394,7 +399,7 @@ class MainViewModel(
             val current = state.first { !it.diagnosticsRunning && !it.loading && !it.savingSettings }
             val latest = current.subscriptions.firstOrNull { it.id == subscriptionId } ?: return@launch
             if (latest.sortMode != NodeSortMode.DELAY) return@launch
-            val unmeasured = latest.profiles.filter { current.measuredResult(latest.id, it.id)?.settings != current.settings.ping }
+            val unmeasured = latest.profiles.filter { current.measuredResult(latest.id, it.id) == null }
             viewModelScope.launch { diagnostics.run(unmeasured, groupId = subscriptionId) }
         }
     }
@@ -519,7 +524,7 @@ class MainViewModel(
             try {
                 val saved=withContext(kotlinx.coroutines.Dispatchers.IO) { settingsRepository.update(base,settings) }
                 mutableState.update { old ->
-                    val results=old.pingResults.filterValues { it.settings==saved.ping }
+                    val results=old.pingResults.currentNodeResults(saved.ping)
                     val needsReconnect = saved.dns != old.settings.dns || saved.bypassLan != old.settings.bypassLan ||
                         saved.logLevel != old.settings.logLevel
                     old.copy(

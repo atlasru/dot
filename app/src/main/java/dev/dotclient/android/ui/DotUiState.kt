@@ -2,6 +2,8 @@ package dev.dotclient.android.ui
 
 import dev.dotclient.android.core.diagnostics.ConnectionProbeResult
 import dev.dotclient.android.core.diagnostics.PingResult
+import dev.dotclient.android.core.diagnostics.currentNodeResults
+import dev.dotclient.android.core.reliability.AutoNodeSelector
 import dev.dotclient.android.core.model.NodeSortMode
 import dev.dotclient.android.core.model.NodeSorter
 import dev.dotclient.android.core.model.Subscription
@@ -45,19 +47,27 @@ data class DotUiState(
         get() = selectedSubscription?.sortMode ?: NodeSortMode.ORIGIN
 
     val sortedProfiles: List<ProxyNode>
-        get() {
-            val batch = diagnosticBatch?.takeIf { it.groupId == selectedSubscriptionId && !it.running }
-            val results = if (selectedSortMode == NodeSortMode.DELAY && batch != null) {
-                pingResults.filterKeys { batch.uncheckedLabel(it) == null }
-            } else pingResults
-            return NodeSorter.sort(profiles, selectedSortMode, results)
-        }
+        get() = NodeSorter.sort(profiles, selectedSortMode,
+            if (selectedSortMode == NodeSortMode.DELAY) currentMeasuredResults(selectedSubscriptionId) else emptyMap())
 
     internal fun uncheckedDiagnosticLabel(groupId: String?, id: String): String? =
         diagnosticBatch?.takeIf { it.groupId == groupId }?.uncheckedLabel(id)
 
-    internal fun measuredResult(groupId: String, id: String): PingResult? =
-        pingResults[id].takeUnless { uncheckedDiagnosticLabel(groupId, id) != null }
+    internal fun measuredResult(groupId: String?, id: String, nowMs: Long = System.currentTimeMillis()): PingResult? =
+        pingResults[id]?.takeIf {
+            id !in testingNodeIds && uncheckedDiagnosticLabel(groupId, id) == null && it.isCurrent(settings.ping, nowMs)
+        }
+
+    internal fun currentMeasuredResults(groupId: String?, nowMs: Long = System.currentTimeMillis()): Map<String, PingResult> {
+        val current = pingResults.currentNodeResults(settings.ping, nowMs)
+        val batch = diagnosticBatch?.takeIf { it.groupId == groupId && !it.running }
+        if (batch == null && testingNodeIds.isEmpty()) return current
+        return current.filterKeys { it !in testingNodeIds && batch?.uncheckedLabel(it) == null }
+    }
+
+    internal fun verifiedAutoProfile(group: Subscription? = selectedSubscription, nowMs: Long = System.currentTimeMillis()): ProxyNode? =
+        group?.let { AutoNodeSelector.selectVerified(it.profiles, currentMeasuredResults(it.id, nowMs),
+            settings.ping, settings.autoExcluded, settings.autoMaxLatencyMs, nowMs) }
 
     val selectedProfileId: String?
         get() = selectedSubscription?.selectedProfileId

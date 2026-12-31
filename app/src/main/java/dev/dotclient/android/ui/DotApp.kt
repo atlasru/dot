@@ -80,6 +80,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.dotclient.android.BuildConfig
 import dev.dotclient.android.core.diagnostics.ConnectionProbeResult
 import dev.dotclient.android.core.diagnostics.PingStatus
+import dev.dotclient.android.core.diagnostics.PingMethod
+import dev.dotclient.android.core.diagnostics.PingResult
 import dev.dotclient.android.core.model.NodeSortMode
 import dev.dotclient.android.core.model.Subscription
 import dev.dotclient.android.core.model.ProxyNode
@@ -286,7 +288,7 @@ private fun HomeScreen(
         ActiveNodeCard(
             profile = selectedProfile,
             runningName = state.runningNodeName,
-            latencyMs = selectedProfile?.let { state.pingResults[it.id]?.latencyMs },
+            measurement = selectedProfile?.let { state.measuredResult(state.selectedSubscriptionId, it.id) },
             onClick = onOpenNodes,
         )
 
@@ -343,7 +345,7 @@ private fun TrafficRate(direction: String, bytesPerSecond: Long) {
 private fun ActiveNodeCard(
     profile: ProxyNode?,
     runningName: String?,
-    latencyMs: Long?,
+    measurement: PingResult?,
     onClick: () -> Unit,
 ) {
     Row(
@@ -369,12 +371,22 @@ private fun ActiveNodeCard(
                 )
             }
         }
-        Crossfade(latencyMs, animationSpec = DotMotion.tween(DotMotion.Fast), label = "node latency") { latency ->
-            Text(
-                latency?.let { "$it ms" } ?: "›",
-                color = Color(0xFF777777),
-                style = MaterialTheme.typography.bodyMedium,
-            )
+        Crossfade(measurement, animationSpec = DotMotion.tween(DotMotion.Fast), label = "node latency") { result ->
+            Column(horizontalAlignment = Alignment.End) {
+                Text(
+                    result?.let { measured -> measured.latencyMs?.let { "$it ms" } ?: measured.status.name } ?: "›",
+                    color = Color(0xFF777777),
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                result?.let {
+                    Text(when (it.method) {
+                        PingMethod.PROXY_GET -> "PROXY GET"
+                        PingMethod.PROXY_HEAD -> "PROXY HEAD"
+                        PingMethod.TCP -> "TCP CONNECT"
+                        PingMethod.ICMP -> "ICMP"
+                    }, color = Color(0xFF777777), style = MaterialTheme.typography.labelSmall)
+                }
+            }
         }
     }
 }
@@ -489,13 +501,9 @@ private fun NodesScreen(
 
 @Composable
 private fun AutoNodeRow(state: DotUiState, onClick: () -> Unit) {
-    val profiles = state.profiles
-    val bestLatency = remember(profiles, state.pingResults) {
-        profiles.asSequence().mapNotNull { state.pingResults[it.id]?.latencyMs }.minOrNull()
-    }
-    val autoTesting = state.autoNodeEnabled && state.diagnosticsRunning
-    val canUseCachedWhileConnected = !state.vpnConnected || bestLatency != null
-    val enabled = !state.vpnBusy && !state.diagnosticsRunning && canUseCachedWhileConnected
+    val bestLatency = state.verifiedAutoProfile()?.let { state.measuredResult(state.selectedSubscriptionId, it.id)?.latencyMs }
+    val autoTesting = state.autoNodeEnabled && state.diagnosticsRunning && !state.connectionTestRunning
+    val enabled = !state.vpnBusy && !state.vpnConnected && !state.diagnosticsRunning && state.settings.ping.method.proxy
 
     Row(
         Modifier.fillMaxWidth()
@@ -520,8 +528,9 @@ private fun AutoNodeRow(state: DotUiState, onClick: () -> Unit) {
             Text(
                 when {
                     autoTesting -> "testing nodes and choosing the fastest…"
-                    state.vpnConnected && bestLatency == null -> "disconnect once to measure nodes"
-                    bestLatency != null -> "connect to the best measured node"
+                    state.vpnConnected -> "disconnect before AUTO selection"
+                    !state.settings.ping.method.proxy -> "AUTO requires Via Proxy GET/HEAD"
+                    bestLatency != null -> "connect to the best verified proxy"
                     else -> "test nodes, choose the fastest and connect"
                 },
                 color = Color(0xFF5F5F5F),
@@ -1142,7 +1151,7 @@ private fun ConnectionTestButton(state: DotUiState, onClick: () -> Unit) {
                 .padding(horizontal = 12.dp, vertical = 7.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text("TEST CONNECTION", color = Color(0xFFBDBDBD), style = MaterialTheme.typography.labelMedium)
+            Text("TEST CONNECTION (PROXY)", color = Color(0xFFBDBDBD), style = MaterialTheme.typography.labelMedium)
             Crossfade(
                 display.label to display.failed,
                 modifier = Modifier.animateContentSize(DotMotion.tween()),

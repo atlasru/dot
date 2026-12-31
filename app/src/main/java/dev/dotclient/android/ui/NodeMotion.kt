@@ -19,16 +19,14 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
 import dev.dotclient.android.core.model.NodeSortMode
+import dev.dotclient.android.core.model.NodeSorter
 import dev.dotclient.android.core.model.ProxyNode
 
 @Composable
 internal fun rememberSortedNodeProfiles(state: DotUiState): List<ProxyNode> {
     val mode = state.selectedSortMode
-    val results = state.pingResults.takeIf { mode == NodeSortMode.DELAY }
-    val finishedBatch = state.diagnosticBatch?.takeIf {
-        mode == NodeSortMode.DELAY && it.groupId == state.selectedSubscriptionId && !it.running
-    }
-    return remember(state.profiles, mode, results, finishedBatch) { state.sortedProfiles }
+    val results = if (mode == NodeSortMode.DELAY) state.currentMeasuredResults(state.selectedSubscriptionId) else emptyMap()
+    return remember(state.profiles, mode, results) { NodeSorter.sort(state.profiles, mode, results) }
 }
 
 @Composable

@@ -265,8 +265,9 @@ impl Store {
         let state = self.inner.lock().map_err(|_| "store lock poisoned".to_string())?;
         let group = state.groups.iter().find(|group| group.id == group_id).ok_or("subscription group not found")?;
         let settings = &state.preferences.advanced.ping;
+        let now = crate::diagnostics::now_ms();
         Ok(group.nodes.iter().filter(|node| {
-            !state.diagnostics.get(&node.id).is_some_and(|result| result.compatible(settings))
+            !state.diagnostics.get(&node.id).is_some_and(|result| result.current_at(settings, now))
         }).cloned().collect())
     }
 
@@ -341,9 +342,12 @@ impl Store {
 fn build_group_view(state: &PersistedState, group: &SubscriptionGroup, live: &HashMap<String, PingResult>) -> GroupView {
     let mut view = GroupView::from(group);
     view.sort_mode = state.sort_modes.get(&group.id).copied().unwrap_or_default();
+    let now = crate::diagnostics::now_ms();
+    let settings = &state.preferences.advanced.ping;
     for node in &mut view.nodes {
         node.favorite = state.favorites.contains(&node.id);
-        if let Some(result) = live.get(&node.id).or_else(|| state.diagnostics.get(&node.id)).filter(|r|r.compatible(&state.preferences.advanced.ping)) {
+        if let Some(result) = live.get(&node.id).filter(|r| r.current_at(settings, now))
+            .or_else(|| state.diagnostics.get(&node.id).filter(|r| r.current_at(settings, now))) {
             node.latency_ms=result.latency_ms;
             node.latency_failed = !result.success && !result.unavailable();
             node.diagnostic=Some(result.clone());
@@ -451,6 +455,57 @@ mod subscription_management_tests {
         SubscriptionGroup { id: id.into(), name: id.into(), url: format!("https://example.invalid/{id}"), updated_at_ms: 1, nodes, hwid: None }
     }
     #[test]
+    fn delay_sort_and_missing_tests_ignore_expired_future_and_incompatible_results() {
+        let f = Fixture::new();
+        let stale = node("stale");
+        let fresh = node("fresh");
+        let future = node("future");
+        let wrong_method = node("wrong-method");
+        let unavailable = node("unavailable");
+        f.store.upsert_group(group("a", vec![
+            stale.clone(), fresh.clone(), future.clone(), wrong_method.clone(), unavailable.clone()
+        ])).unwrap();
+        f.store.set_sort_mode("a", NodeSortMode::Delay).unwrap();
+        let mut advanced = f.store.preferences().advanced;
+        advanced.ping.method = crate::settings::PingMethod::ProxyHead;
+        f.store.set_advanced(advanced).unwrap();
+        let settings = f.store.preferences().advanced.ping;
+        let c = std::sync::atomic::AtomicBool::new(false);
+        let mut expired_result = crate::diagnostics::measure(&settings, false, &c, || Ok(1));
+        expired_result.tested_at_ms = expired_result.tested_at_ms.saturating_sub(900_000);
+        f.store.record_diagnostic(&stale.id, expired_result.clone()).unwrap();
+        let current_result = crate::diagnostics::measure(&settings, false, &c, || Ok(12));
+        f.store.record_diagnostic(&fresh.id, current_result.clone()).unwrap();
+        let mut future_result = current_result.clone();
+        future_result.tested_at_ms += 60_000;
+        f.store.record_diagnostic(&future.id, future_result).unwrap();
+        let mut alternate = settings.clone();
+        alternate.method = crate::settings::PingMethod::Tcp;
+        let other_result = crate::diagnostics::measure(&alternate, false, &c, || Ok(2));
+        // An incompatible result is never stored, or projected from the live batch.
+        f.store.record_diagnostic(&wrong_method.id, other_result.clone()).unwrap();
+        let unsupported = crate::diagnostics::measure(&settings, false, &c, || {
+            Err("HEAD unsupported by test server".into())
+        });
+        f.store.record_diagnostic(&unavailable.id, unsupported).unwrap();
+
+        let live = HashMap::from([(fresh.id.clone(), expired_result), (wrong_method.id.clone(), other_result)]);
+        let groups = f.store.groups_with_results(&live);
+        let nodes = &groups[0].nodes;
+        assert_eq!(nodes[0].id, fresh.id);
+        assert_eq!(nodes[0].latency_ms, Some(12));
+        let unsupported_node = nodes.iter().find(|n| n.id == unavailable.id).unwrap();
+        assert!(unsupported_node.diagnostic.is_some());
+        assert!(unsupported_node.latency_ms.is_none() && !unsupported_node.latency_failed);
+        for id in [&stale.id, &future.id, &wrong_method.id] {
+            let view = nodes.iter().find(|n| &n.id == id).unwrap();
+            assert!(view.diagnostic.is_none() && view.latency_ms.is_none() && !view.latency_failed);
+        }
+        let missing: HashSet<_> = f.store.unmeasured_nodes("a").unwrap().into_iter().map(|n| n.id).collect();
+        assert_eq!(missing, HashSet::from([stale.id.clone(), future.id.clone(), wrong_method.id.clone()]));
+        assert_eq!(f.store.auto_selection("a").unwrap().node_id.as_deref(), Some(fresh.id.as_str()));
+    }
+    #[test]
     fn refresh_preserves_selection_favorites_latency_and_shared_metadata() {
         let f = Fixture::new();
         let old = node("old"); let new = node("new");
@@ -459,7 +514,7 @@ mod subscription_management_tests {
         f.store.set_selection("a", &old.id).unwrap();
         f.store.set_favorite(&old.id, true).unwrap();
         let mut prefs=f.store.preferences().advanced; prefs.auto_excluded.insert(old.id.clone()); f.store.set_advanced(prefs).unwrap();
-        f.store.record_latency(&old.id, Some(42), false, 2).unwrap();
+        f.store.record_latency(&old.id, Some(42), false, crate::diagnostics::now_ms()).unwrap();
         let result = f.store.apply_refresh("a", vec![new.clone()], 3).unwrap();
         assert!(!result.selected_node_removed);
         assert_eq!(f.store.selection().node_id.as_deref(), Some(new.id.as_str()));

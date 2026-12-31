@@ -102,6 +102,7 @@ class PingEngine(private val context: Context) {
         val nodeIds = requests.mapTo(hashSetOf()) { it.getString("id") }
         val responses = Channel<Message>(requests.size + 1, onUndeliveredElement = Message::recycle)
         var remote: Messenger? = null
+        var listening = true
         val reply = Messenger(Handler(Looper.getMainLooper()) { message ->
             if (message.arg1 == id) {
                 val response = Message.obtain(message)
@@ -111,6 +112,7 @@ class PingEngine(private val context: Context) {
         })
         val connection = object : ServiceConnection {
             override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+                if (!listening) return
                 val messenger = Messenger(binder)
                 remote = messenger
                 val message = Message.obtain(null, PingService.START, id, 0)
@@ -136,13 +138,13 @@ class PingEngine(private val context: Context) {
 
         try {
             val budget = (settings.timeoutSeconds * settings.attempts + 15) * 1000L
-            var completed = 0
-            while (completed <= requests.size) {
-                val response = withTimeoutOrNull(budget) { responses.receiveCatching() }
-                if (response == null) {
-                    Log.w("DotDiagnostics", "Diagnostics batch exceeded its deadline")
-                    return@withContext "Diagnostics batch timed out"
-                }
+            val progress = BatchProgress(nodeIds, budget)
+            // A failed core can split the batch into sequential sub-batches. Renew
+            // the idle deadline only for a valid new node; at most N renewals.
+            while (true) {
+                val remaining = progress.remainingMs()
+                if (remaining == 0L) break
+                val response = withTimeoutOrNull(remaining) { responses.receiveCatching() } ?: break
                 val message = response.getOrNull() ?: return@withContext "Diagnostics service stopped"
                 try {
                     when (message.what) {
@@ -150,11 +152,13 @@ class PingEngine(private val context: Context) {
                             val node = message.data.getString("node")
                             val payload = message.data.getString("result")
                             if (node != null && node in nodeIds && payload != null) {
-                                onResult(node, PingResult.from(JSONObject(payload)), message.arg2 == PingService.PROXY_SETUP_FAILED)
-                                completed++
+                                val result = runCatching { PingResult.from(JSONObject(payload)) }.getOrNull()
+                                if (result != null && result.settings == settings && progress.accept(node)) {
+                                    onResult(node, result, message.arg2 == PingService.PROXY_SETUP_FAILED)
+                                }
                             }
                         }
-                        PingService.FINISHED -> return@withContext if (completed == requests.size) null
+                        PingService.FINISHED -> return@withContext if (progress.complete) null
                             else "Diagnostics service returned incomplete results"
                         PingService.FAILED -> return@withContext "Diagnostics service could not run the test"
                     }
@@ -162,10 +166,12 @@ class PingEngine(private val context: Context) {
                     message.recycle()
                 }
             }
-            "Diagnostics service returned duplicate results"
+            Log.w("DotDiagnostics", "Diagnostics batch exceeded its deadline")
+            "Diagnostics batch timed out"
         } finally {
+            listening = false
             runCatching { remote?.send(Message.obtain(null, PingService.CANCEL, id, 0)) }
-            context.unbindService(connection)
+            runCatching { context.unbindService(connection) }
             responses.cancel()
         }
     }

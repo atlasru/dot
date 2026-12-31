@@ -44,6 +44,16 @@ fun aggregate(samples: List<Long>, mode: Aggregation): Long? {
 }
 enum class PingStatus { OK, FAIL, UNAVAILABLE }
 
+private const val NODE_RESULT_LIFETIME_MS = 15 * 60_000L
+
+internal fun Map<String, PingResult>.currentNodeResults(
+    settings: PingSettings,
+    nowMs: Long = System.currentTimeMillis(),
+): Map<String, PingResult> {
+    if (values.all { it.isCurrent(settings, nowMs) }) return this
+    return filterValues { it.isCurrent(settings, nowMs) }
+}
+
 data class PingResult(
     val settings: PingSettings,
     val latencyMs: Long?,
@@ -60,8 +70,12 @@ data class PingResult(
     val success get() = status == PingStatus.OK
     val method get() = settings.method
     val url get() = settings.url.takeIf { method.proxy }
-    fun verified(current: PingSettings) = success && !activeTunnel && method.proxy &&
-        settings == current && System.currentTimeMillis() - testedAtMs in 0..899_999
+    internal fun isCurrent(current: PingSettings, nowMs: Long = System.currentTimeMillis()) =
+        !activeTunnel && settings == current && testedAtMs in 0L..nowMs &&
+            nowMs - testedAtMs < NODE_RESULT_LIFETIME_MS
+
+    fun verified(current: PingSettings, nowMs: Long = System.currentTimeMillis()) =
+        success && method.proxy && isCurrent(current, nowMs)
     fun json() = JSONObject()
         .put("settings", settings.json())
         .put("latency_ms", latencyMs ?: JSONObject.NULL)

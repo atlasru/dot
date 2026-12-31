@@ -54,8 +54,32 @@ class NodeDiagnosticDisplayTest {
         assertEquals(0, retested.diagnosticBatch?.counts?.checked)
     }
 
+    @Test fun staleFutureMismatchedAndPendingResultsAreNotDisplayedAsFresh() {
+        val now = 2_000_000L
+        val recent = result(PingStatus.OK, latency = 48).copy(testedAtMs = now - 1)
+        val state = DotUiState(
+            selectedSubscriptionId = "group",
+            pingResults = mapOf(
+                "recent" to recent,
+                "old" to recent.copy(testedAtMs = now - 900_000),
+                "future" to recent.copy(testedAtMs = now + 1),
+                "other" to recent.copy(settings = recent.settings.copy(attempts = 1)),
+                "active" to recent.copy(activeTunnel = true),
+                "pending" to recent,
+            ),
+            testingNodeIds = setOf("pending"),
+        )
+        assertEquals("48 ms", state.nodeDiagnosticDisplay("recent", nowMs = now).badge)
+        for (id in listOf("old", "future", "other", "active")) {
+            assertEquals("--", state.nodeDiagnosticDisplay(id, nowMs = now).badge)
+            assertNull(state.measuredResult("group", id, now))
+        }
+        assertEquals("··", state.nodeDiagnosticDisplay("pending", nowMs = now).badge)
+        assertEquals(setOf("recent"), state.currentMeasuredResults("group", now).keys)
+    }
+
     private fun result(status: PingStatus, reason: String? = null, latency: Long? = null) = PingResult(
-        settings = PingSettings(), latencyMs = latency, testedAtMs = 1,
+        settings = PingSettings(), latencyMs = latency, testedAtMs = System.currentTimeMillis(),
         status = status, error = reason, samples = listOfNotNull(latency),
     )
 }
